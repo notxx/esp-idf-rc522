@@ -448,6 +448,7 @@ static esp_err_t rc522_card_write(rc522_handle_t rc522, rc522_cmd_t cmd, uint8_t
     uint8_t last_bits = 0; // 最后几位变量
     uint8_t nn = 0; // 临时变量
     uint8_t tmp; // 临时变量
+    if (rxbits) *rxbits = 0;
     
     // 根据命令设置中断请求和中断等待寄存器值
     if (cmd == RC522_CMD_AUTHENT) {
@@ -490,18 +491,23 @@ static esp_err_t rc522_card_write(rc522_handle_t rc522, rc522_cmd_t cmd, uint8_t
         if ((tmp & 0x1B) == 0) { // 如果没有错误
             if (cmd == RC522_CMD_TRANSCEIVE) {
                 ESP_ERR_RET_GUARD(rc522_read(rc522, RC522_REG_FIFO_LEVEL, &nn)); // 读取FIFO水平寄存器
+                if (nn > 64) { // MFRC522 硬件 FIFO 容量为 64 字节,超限为 SPI 干扰
+                    ESP_LOGW(TAG, "Invalid FIFO level: %u", nn);
+                    return ESP_ERR_INVALID_RESPONSE;
+                }
                 ESP_ERR_RET_GUARD(rc522_read(rc522, RC522_REG_CONTROL, &tmp)); // 读取控制寄存器
 
                 last_bits = tmp & 0x07; // 获取最后几位
 
-                if (last_bits != 0) { // 如果最后几位不为0
+                if (nn == 0) {
+                    *rxbits = last_bits;
+                    nn = 1;
+                } else if (last_bits != 0) { // 如果最后几位不为0
                     ESP_LOGI(TAG, "last_bits: %d", last_bits);
                     *rxbits = ((nn - 1) << 3) + last_bits; // 计算接收数据长度
                 } else {
                     *rxbits = nn << 3; // 直接使用FIFO水平寄存器的值
                 }
-
-                if (nn == 0) nn = 1;
 
                 memset(rc522->rxbuf, 0, sizeof(rc522->rxbuf));
                 for (i = 0; i < nn; i++) { // 逐个读取数据
@@ -963,7 +969,7 @@ esp_err_t rc522_start(rc522_handle_t rc522) {
                     ESP_LOGE(TAG, "RW test failed %u", i);
                     rc522_destroy(rc522);
 
-                    return err;
+                    return ESP_ERR_INVALID_RESPONSE;
                 }
             }
         }
@@ -1034,15 +1040,17 @@ esp_err_t rc522_pause(rc522_handle_t rc522) {
  * @return esp_err_t 返回操作的结果，成功返回ESP_OK，失败返回相应的错误码
  */
 static esp_err_t rc522_destroy_transport(rc522_handle_t rc522) {
-    esp_err_t err;
+    esp_err_t err = ESP_OK;
 
     // 根据配置的传输层类型执行相应的销毁操作
     switch(rc522->config.transport) {
         case RC522_TRANSPORT_SPI:
-            err = spi_bus_remove_device(rc522->spi_handle); // 从SPI总线上移除设备
-            // 如果总线是由用户初始化的，释放总线
-            if (rc522->bus_initialized_by_user) {
-                err = spi_bus_free(rc522->config.spi.host);
+            if (rc522->spi_handle) {
+                err = spi_bus_remove_device(rc522->spi_handle); // 从SPI总线上移除设备
+                rc522->spi_handle = NULL;
+            }
+            if (!rc522->bus_initialized_by_user) {
+                spi_bus_free(rc522->config.spi.host);
             }
             break;
         case RC522_TRANSPORT_I2C:
@@ -1061,7 +1069,8 @@ static esp_err_t rc522_destroy_transport(rc522_handle_t rc522) {
 /**
  * @brief 释放RC522资源
  * 
- * 该函数用于安全地停止并释放与RC522相关的所有资源，包括暂停任务、释放传输资源、删除事件循环和配置数据。
+ * 该函数用于安全地停止并释放与RC522相关的所有资源，包括暂停任务、释放传输资源和删除事件循环。
+ * 注意：rc522 结构体本身由调用方分配（可能位于静态段或栈上），此处不调用 free(rc522)。
  * 
  * @param rc522 RC522设备句柄，指向包含RC522设备相关信息的结构体。
  * @return esp_err_t 返回操作结果，ESP_OK表示成功，其他值表示错误代码。
@@ -1082,7 +1091,17 @@ esp_err_t rc522_destroy(rc522_handle_t rc522) {
     err = rc522_pause(rc522); // 停止任务
     rc522->running = false; // 标记RC522为停止状态，任务将自行删除
 
-    // TODO: 在这里等待任务退出
+    if (rc522->task_handle) {
+        // 唤醒可能阻塞在 EVENT_BIT_HARDWARE_READY 上的任务使其自行退出
+        xTaskNotify(rc522->task_handle, EVENT_BIT_HARDWARE_READY, eSetBits);
+        for (int wait = 0; wait < 50 && rc522->task_handle != NULL; wait++) {
+            vTaskDelay(10 / portTICK_PERIOD_MS);
+        }
+        if (rc522->task_handle != NULL) {
+            vTaskDelete(rc522->task_handle);
+            rc522->task_handle = NULL;
+        }
+    }
 
     err = rc522_destroy_transport(rc522); // 释放RC522传输资源
 
@@ -1090,8 +1109,6 @@ esp_err_t rc522_destroy(rc522_handle_t rc522) {
         err = esp_event_loop_delete(rc522->event_handle); // 如果事件句柄存在，删除事件循环
         rc522->event_handle = NULL; // 将事件句柄置空
     }
-
-    free(rc522); // 释放RC522设备句柄内存
 
     return err; // 返回操作结果
 }
@@ -1308,6 +1325,7 @@ static void rc522_task(void* arg) {
         vTaskDelay(delay_interval_ms / portTICK_PERIOD_MS);
     }
 
-    // 任务结束时删除自身。
+    // 任务结束时清空句柄并删除自身。
+    rc522->task_handle = NULL;
     vTaskDelete(NULL);
 }
